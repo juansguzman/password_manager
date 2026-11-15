@@ -1,106 +1,273 @@
 import os
-import sys
 import json
-import getpass
-from argon2 import PasswordHasher
+import re
+import logging
+from datetime import datetime, timedelta
+from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+import jwt
+import argon2
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
-VAULT_FILE = "vault.enc"
-SALT_FILE = "salt.bin"
-MAX_ATTEMPTS = 3
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
 
-def derive_key(master_password: str, salt: bytes) -> bytes:
-    ph = PasswordHasher(time_cost=2, memory_cost=65536, parallelism=2, hash_len=32, salt_len=16)
-    hash_bytes = ph.hash(master_password, salt=salt).encode('utf-8')
-    return hash_bytes[:32] 
+# --- SECURITY CONFIGURATION ---
+SECRET_KEY = os.urandom(32).hex() 
+ALGORITHM = "HS256"
+SESSION_MINUTES = 15
+DATA_DIR = "./data"
+METADATA_FILE = f"{DATA_DIR}/metadata.json"
+os.makedirs(DATA_DIR, exist_ok=True)
 
-def encrypt_and_save(vault_data: dict, master_password: str, salt: bytes):
-    key = derive_key(master_password, salt)
-    aesgcm = AESGCM(key)
-    nonce = os.urandom(12)
-    plaintext = json.dumps(vault_data).encode('utf-8')
-    ciphertext = aesgcm.encrypt(nonce, plaintext, None)
-    with open(VAULT_FILE, "wb") as f:
-        f.write(nonce + ciphertext)
+# --- AUDIT LOGGING CONFIGURATION ---
+logging.basicConfig(
+    filename=f'{DATA_DIR}/security_audit.log',
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
-def init_vault() -> tuple[str, bytes]:
-    print("\nNo se encontró una bóveda. Iniciando configuración por primera vez...")
-    master_pwd = getpass.getpass("Crea tu nueva contraseña maestra: ")
-    confirm_pwd = getpass.getpass("Confirma tu contraseña maestra: ")
+# --- RATE LIMITER ---
+limiter = Limiter(key_func=get_remote_address)
+app = FastAPI(title="Zero-Knowledge Password API")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+security = HTTPBearer()
+
+# --- DATA MODELS ---
+class AuthRequest(BaseModel):
+    username: str
+    master_password: str
+
+class AddCredential(BaseModel):
+    username: str
+    master_password: str
+    service: str
+    service_username: str
+    service_password: str
+
+# --- METADATA SYSTEM (IAM) ---
+def load_metadata():
+    if not os.path.exists(METADATA_FILE):
+        return {}
+    with open(METADATA_FILE, "r") as f:
+        return json.load(f)
+
+def save_metadata(data):
+    with open(METADATA_FILE, "w") as f:
+        json.dump(data, f)
+
+# --- CRYPTOGRAPHIC FUNCTIONS ---
+def wipe_memory(byte_obj: bytearray):
+    for i in range(len(byte_obj)): byte_obj[i] = 0
+
+def derive_key(master_password: str, salt: bytes) -> bytearray:
+    key = argon2.low_level.hash_secret_raw(
+        secret=master_password.encode('utf-8'),
+        salt=salt,
+        time_cost=2,
+        memory_cost=65536,
+        parallelism=2,
+        hash_len=32,
+        type=argon2.low_level.Type.ID
+    )
+    return bytearray(key)
+
+# --- SESSION MANAGEMENT (JWT) ---
+def create_access_token(username: str, role: str):
+    expire = datetime.utcnow() + timedelta(minutes=SESSION_MINUTES)
+    to_encode = {"sub": username, "role": role, "exp": expire}
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        return payload
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token.")
+
+def verify_admin(payload: dict = Depends(verify_token)):
+    if payload.get("role") != "admin":
+        logger.warning(f"Unauthorized admin access attempt by {payload.get('sub')}")
+        raise HTTPException(status_code=403, detail="Admin privileges required.")
+    return payload
+
+# --- FRONTEND ROUTE ---
+@app.get("/")
+def serve_frontend():
+    return FileResponse("static/index.html")
+
+# --- API ENDPOINTS ---
+@app.post("/api/init")
+@limiter.limit("5/minute")
+def init_vault(request: Request, req: AuthRequest):
+    if not re.fullmatch(r"^[a-zA-Z0-9]+$", req.username) or len(req.username) > 30:
+        logger.warning(f"Path Traversal attempt from {request.client.host}")
+        raise HTTPException(status_code=400, detail="Invalid username format.")
+        
+    vault_path = f"{DATA_DIR}/{req.username}_vault.enc"
+    salt_path = f"{DATA_DIR}/{req.username}_salt.bin"
     
-    if master_pwd != confirm_pwd:
-        print("Las contraseñas no coinciden. Ejecuta el programa de nuevo.")
-        sys.exit(1)
+    if os.path.exists(vault_path):
+        raise HTTPException(status_code=400, detail="Vault already exists for this user.")
         
-    salt = os.urandom(16)
-    with open(SALT_FILE, "wb") as f:
-        f.write(salt)
-        
-    encrypt_and_save({}, master_pwd, salt)
-    print("Bóveda vacía inicializada y cifrada con éxito.\n")
-    return master_pwd, salt
+    # Metadata Registration
+    metadata = load_metadata()
+    role = "admin" if req.username == "admin" else "user"
+    metadata[req.username] = {
+        "role": role,
+        "status": "active",
+        "failed_attempts": 0
+    }
+    save_metadata(metadata)
 
-def login() -> tuple[dict, str, bytes]:
-    with open(SALT_FILE, "rb") as f:
-        salt = f.read()
+    # Crypto Generation
+    salt = os.urandom(16)
+    with open(salt_path, "wb") as f: f.write(salt)
         
-    with open(VAULT_FILE, "rb") as f:
-        data = f.read()
+    key = derive_key(req.master_password, salt)
+    aesgcm = AESGCM(bytes(key))
+    nonce = os.urandom(12)
+    ciphertext = aesgcm.encrypt(nonce, json.dumps({}).encode('utf-8'), None)
+    
+    with open(vault_path, "wb") as f: f.write(nonce + ciphertext)
+    wipe_memory(key)
+    
+    logger.info(f"New vault created for user: {req.username} ({role})")
+    return {"message": "Vault initialized successfully."}
+
+@app.post("/api/login")
+@limiter.limit("5/minute")
+def login(request: Request, req: AuthRequest):
+    metadata = load_metadata()
+    user_meta = metadata.get(req.username)
+    
+    if not user_meta:
+        logger.warning(f"Login attempt for non-existent user ({req.username})")
+        raise HTTPException(status_code=404, detail="Vault not found.")
+        
+    if user_meta["status"] == "locked":
+        logger.warning(f"Login attempt on locked account ({req.username})")
+        raise HTTPException(status_code=403, detail="Account is locked due to multiple failed attempts. Contact Admin.")
+
+    vault_path = f"{DATA_DIR}/{req.username}_vault.enc"
+    salt_path = f"{DATA_DIR}/{req.username}_salt.bin"
+    
+    with open(salt_path, "rb") as f: salt = f.read()
+    with open(vault_path, "rb") as f: data = f.read()
         
     nonce, ciphertext = data[:12], data[12:]
+    key = derive_key(req.master_password, salt)
+    aesgcm = AESGCM(bytes(key))
     
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        master_pwd = getpass.getpass(f"Ingresa la contraseña maestra (Intento {attempt}/{MAX_ATTEMPTS}): ")
-        key = derive_key(master_pwd, salt)
-        aesgcm = AESGCM(key)
+    try:
+        aesgcm.decrypt(nonce, ciphertext, None)
+        wipe_memory(key)
         
-        try:
-            plaintext = aesgcm.decrypt(nonce, ciphertext, None)
-            vault_data = json.loads(plaintext.decode('utf-8'))
-            print("\n¡Autenticación exitosa! Bóveda desbloqueada.")
-            return vault_data, master_pwd, salt
-        except Exception:
-            print("Contraseña incorrecta.")
-            
-    # Mantenemos el cierre automático aquí solo si se superan los 3 intentos por seguridad contra ataques
-    print("\nLímite de intentos superado. Cerrando programa por seguridad.")
-    sys.exit(1)
+        # Reset failed attempts on success
+        user_meta["failed_attempts"] = 0
+        save_metadata(metadata)
+        
+        token = create_access_token(req.username, user_meta["role"])
+        logger.info(f"Successful login: {req.username}")
+        return {"access_token": token, "role": user_meta["role"], "token_type": "bearer"}
+        
+    except InvalidTag:
+        wipe_memory(key)
+        # Handle Brute Force Lockout
+        user_meta["failed_attempts"] += 1
+        if user_meta["failed_attempts"] >= 3:
+            user_meta["status"] = "locked"
+            logger.critical(f"Account LOCKED: {req.username} exceeded 3 failed attempts.")
+        save_metadata(metadata)
+        
+        raise HTTPException(status_code=401, detail=f"Incorrect master password. Attempts left: {3 - user_meta['failed_attempts']}")
 
-if __name__ == "__main__":
-    print("=== Gestor de Contraseñas Seguro ===")
+@app.post("/api/vault")
+@limiter.limit("20/minute")
+def get_vault(request: Request, req: AuthRequest, payload: dict = Depends(verify_token)):
+    username = payload.get("sub")
+    if username != req.username:
+        raise HTTPException(status_code=403, detail="Access denied.")
+        
+    with open(f"{DATA_DIR}/{username}_salt.bin", "rb") as f: salt = f.read()
+    with open(f"{DATA_DIR}/{username}_vault.enc", "rb") as f: data = f.read()
+        
+    key = derive_key(req.master_password, salt)
+    try:
+        plaintext = AESGCM(bytes(key)).decrypt(data[:12], data[12:], None)
+        wipe_memory(key)
+        return {"vault": json.loads(plaintext.decode('utf-8'))}
+    except Exception:
+        wipe_memory(key)
+        raise HTTPException(status_code=401, detail="Decryption failed.")
+
+@app.post("/api/add")
+@limiter.limit("10/minute")
+def add_credential(request: Request, req: AddCredential, payload: dict = Depends(verify_token)):
+    username = payload.get("sub")
+    if username != req.username:
+        raise HTTPException(status_code=403, detail="Access denied.")
+        
+    vault_path = f"{DATA_DIR}/{username}_vault.enc"
+    salt_path = f"{DATA_DIR}/{username}_salt.bin"
     
-    if not os.path.exists(VAULT_FILE) or not os.path.exists(SALT_FILE):
-        master_pwd, salt = init_vault()
-        vault_data = {}
-    else:
-        vault_data, master_pwd, salt = login()
+    with open(salt_path, "rb") as f: salt = f.read()
+    with open(vault_path, "rb") as f: data = f.read()
         
-    # Bucle infinito: el programa no saldrá de aquí a menos que se escriba 'exit'
-    while True:
-        print("\nOpciones: [ver] bóveda | [agregar] credencial | [exit]")
-        action = input("Selecciona una acción: ").strip().lower()
+    key = derive_key(req.master_password, salt)
+    aesgcm = AESGCM(bytes(key))
+    
+    try:
+        plaintext = aesgcm.decrypt(data[:12], data[12:], None)
+        vault_data = json.loads(plaintext.decode('utf-8'))
         
-        if action == "exit":
-            print("Cerrando bóveda de forma segura. ¡Adiós!")
-            break  # Esto rompe el bucle y permite que el programa termine naturalmente
-            
-        elif action == "ver":
-            if not vault_data:
-                print("La bóveda está vacía.")
-            else:
-                print("\nCuentas guardadas:")
-                for sitio in vault_data.keys():
-                    print(f"- {sitio}")
-                    
-        elif action == "agregar":
-            print("\n--- Agregar nueva credencial ---")
-            sitio = input("Sitio web o identificador: ")
-            password_sitio = getpass.getpass(f"Contraseña para {sitio}: ")
-            
-            vault_data[sitio] = password_sitio
-            encrypt_and_save(vault_data, master_pwd, salt)
-            print(f"Credencial para '{sitio}' guardada y bóveda cifrada nuevamente.")
-            
-        else:
-            # Si el usuario escribe cualquier otra cosa, el programa le avisa y vuelve a preguntar
-            print("Comando no reconocido. Por favor, escribe 'ver', 'agregar' o 'exit'.")
+        if req.service not in vault_data:
+            vault_data[req.service] = {}
+        vault_data[req.service][req.service_username] = req.service_password
+        
+        new_nonce = os.urandom(12)
+        new_ciphertext = aesgcm.encrypt(new_nonce, json.dumps(vault_data).encode('utf-8'), None)
+        
+        with open(vault_path, "wb") as f: f.write(new_nonce + new_ciphertext)
+        wipe_memory(key)
+        return {"message": "Credential added successfully."}
+    except Exception:
+        wipe_memory(key)
+        raise HTTPException(status_code=401, detail="Decryption failed. Cannot add credential.")
+
+# --- ADMIN ENDPOINTS ---
+@app.get("/api/admin/users")
+def get_all_users(payload: dict = Depends(verify_admin)):
+    metadata = load_metadata()
+    return {"users": metadata}
+
+@app.delete("/api/admin/users/{target_user}")
+def delete_user(target_user: str, payload: dict = Depends(verify_admin)):
+    if target_user == "admin":
+        raise HTTPException(status_code=400, detail="Cannot delete the admin account.")
+        
+    metadata = load_metadata()
+    if target_user not in metadata:
+        raise HTTPException(status_code=404, detail="User not found.")
+        
+    # Delete metadata entry
+    del metadata[target_user]
+    save_metadata(metadata)
+    
+    # Delete cryptographic files
+    vault_path = f"{DATA_DIR}/{target_user}_vault.enc"
+    salt_path = f"{DATA_DIR}/{target_user}_salt.bin"
+    if os.path.exists(vault_path): os.remove(vault_path)
+    if os.path.exists(salt_path): os.remove(salt_path)
+    
+    logger.info(f"Admin deleted user account: {target_user}")
+    return {"message": f"User {target_user} securely deleted."}

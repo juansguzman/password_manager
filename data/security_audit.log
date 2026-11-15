@@ -1,0 +1,25 @@
+2026-11-15 20:19:26,584 - INFO - New vault created for user: admin (admin)
+2026-11-15 20:19:29,719 - INFO - Successful login: admin
+2026-11-15 20:21:04,548 - WARNING - Login attempt for non-existent user (Juan)
+2026-11-15 20:21:22,849 - WARNING - Login attempt for non-existent user (Juan)
+2026-11-15 20:21:23,760 - WARNING - Login attempt for non-existent user (Juan)
+2026-11-15 20:21:24,170 - WARNING - Login attempt for non-existent user (Juan)
+2026-11-15 20:21:24,500 - WARNING - Login attempt for non-existent user (Juan)
+2026-11-15 20:21:24,678 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:24,848 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:38,704 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:39,557 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:39,739 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:39,918 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:40,318 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:40,510 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:21:53,277 - WARNING - ratelimit 5 per 1 minute (192.168.65.1) exceeded at endpoint: /api/login
+2026-11-15 20:24:16,812 - INFO - Successful login: admin
+2026-11-15 20:24:57,457 - WARNING - Login attempt for non-existent user (jeans)
+2026-11-15 20:24:59,427 - INFO - New vault created for user: jeans (user)
+2026-11-15 20:25:01,215 - INFO - Successful login: jeans
+2026-11-15 20:30:15,409 - INFO - New vault created for user: Maria (user)
+2026-11-15 20:30:16,716 - INFO - Successful login: Maria
+2026-11-15 20:30:30,787 - WARNING - Login attempt for non-existent user ()
+2026-11-15 20:31:03,382 - INFO - Successful login: admin
+2026-11-15 20:31:33,551 - INFO - Successful login: jeans
