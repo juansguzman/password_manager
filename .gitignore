@@ -1,10 +1,7 @@
-# Entornos virtuales
 venv/
 __pycache__/
-*.pyc
-
-# Archivos generados por los scripts de seguridad
+.pytest_cache/
+data/
 *.enc
-*.dec
-vault.enc
-salt.bin
+*.bin
+*.log

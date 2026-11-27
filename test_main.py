@@ -1,99 +1,120 @@
-import pytest
-from fastapi.testclient import TestClient
-from main import app, wipe_memory, DATA_DIR, METADATA_FILE, limiter
 import os
 import json
+import pytest
+from main import (
+    DATA_DIR,
+    METADATA_FILE,
+    wipe_memory,
+    init_vault,
+    authenticate,
+    get_vault,
+    add_credential,
+    admin_list_users,
+    admin_unlock_user,
+    admin_delete_user,
+)
 
-client = TestClient(app)
-limiter.enabled = False
-# --- HELPER FUNCTION FOR CLEANUP ---
+
 def cleanup_test_user(username: str):
-    """Safely removes crypto files and metadata for a test user."""
-    vault_path = f"{DATA_DIR}/{username}_vault.enc"
-    salt_path = f"{DATA_DIR}/{username}_salt.bin"
-    if os.path.exists(vault_path): os.remove(vault_path)
-    if os.path.exists(salt_path): os.remove(salt_path)
-    
+    for ext in ("_vault.enc", "_salt.bin"):
+        path = f"{DATA_DIR}/{username}{ext}"
+        if os.path.exists(path):
+            os.remove(path)
+
     if os.path.exists(METADATA_FILE):
-        with open(METADATA_FILE, "r") as f:
+        with open(METADATA_FILE, "r", encoding="utf-8") as f:
             meta = json.load(f)
         if username in meta:
             del meta[username]
-            with open(METADATA_FILE, "w") as f:
+            with open(METADATA_FILE, "w", encoding="utf-8") as f:
                 json.dump(meta, f)
 
-# --- 1. MEMORY HANDLING CHECKS ---
+
 def test_wipe_memory():
-    sensitive_data = bytearray(b"super_secret_key_12345")
-    wipe_memory(sensitive_data)
-    assert sensitive_data == bytearray(b"\x00" * 22)
-    assert b"super_secret" not in sensitive_data
+    sensitive = bytearray(b"super_secret_key_12345")
+    wipe_memory(sensitive)
+    assert sensitive == bytearray(b"\x00" * 22)
+    assert b"super_secret" not in sensitive
 
-# --- 2. INPUT VALIDATION EDGE CASES ---
+
 def test_init_invalid_username():
-    response = client.post("/api/init", json={
-        "username": "../admin",
-        "master_password": "Password123"
-    })
-    assert response.status_code == 400
+    with pytest.raises(ValueError, match="Invalid username"):
+        init_vault("../admin", "CorrectHorseBatteryStaple!99")
 
-# --- 3. AUTHENTICATION & ENCRYPTION CORRECTNESS ---
-def test_init_and_login_success():
-    test_user = "testuser1"
-    cleanup_test_user(test_user)
 
-    client.post("/api/init", json={"username": test_user, "master_password": "StrongPass1!"})
-    res_login = client.post("/api/login", json={"username": test_user, "master_password": "StrongPass1!"})
-    
-    assert res_login.status_code == 200
-    assert "access_token" in res_login.json()
-    assert res_login.json()["role"] == "user" # Ensure standard role
-    cleanup_test_user(test_user)
+def test_init_weak_password():
+    with pytest.raises(ValueError, match="too weak"):
+        init_vault("weakuser", "123456")
 
-# --- 4. BRUTE FORCE LOCKOUT (NEW FEATURE TEST) ---
+
+def test_init_login_and_credentials():
+    user = "testuser1"
+    cleanup_test_user(user)
+    strong_pass = "CorrectHorseBatteryStaple!99"
+
+    role = init_vault(user, strong_pass)
+    assert role == "user"
+
+    key, auth_role = authenticate(user, strong_pass)
+    assert auth_role == "user"
+
+    add_credential(user, key, "github.com", "juanse", "MySecretRepoPass!")
+    vault = get_vault(user, key)
+    assert vault["github.com"]["juanse"] == "MySecretRepoPass!"
+
+    wipe_memory(key)
+    cleanup_test_user(user)
+
+
 def test_brute_force_lockout():
-    """Test that 3 failed logins lock the account."""
-    test_user = "lockeduser"
-    cleanup_test_user(test_user)
+    user = "lockeduser"
+    cleanup_test_user(user)
+    init_vault(user, "CorrectHorseBatteryStaple!99")
 
-    client.post("/api/init", json={"username": test_user, "master_password": "CorrectPass!"})
-    
-    # 3 Failed Attempts
     for _ in range(3):
-        res = client.post("/api/login", json={"username": test_user, "master_password": "WrongPassword!"})
-        assert res.status_code == 401
-        
-    # 4th Attempt (Should be locked out, yielding 403 instead of 401)
-    res_locked = client.post("/api/login", json={"username": test_user, "master_password": "WrongPassword!"})
-    assert res_locked.status_code == 403
-    assert "locked" in res_locked.json()["detail"]
-    cleanup_test_user(test_user)
+        with pytest.raises(ValueError, match="Incorrect master password"):
+            authenticate(user, "WrongPassword!")
 
-# --- 5. PER-USER ACCESS CONTROL (UPDATED TO POST) ---
-def test_access_vault_without_token():
-    response = client.post("/api/vault", json={
-        "username": "testuser1",
-        "master_password": "StrongPass1!"
-    })
-    # 403 Forbidden because no Bearer token was provided
-    assert response.status_code == 403 
+    with pytest.raises(PermissionError, match="Account is locked"):
+        authenticate(user, "CorrectHorseBatteryStaple!99")
 
-# --- 6. SUPER ADMINISTRATOR ISOLATION (NEW FEATURE TEST) ---
-def test_admin_creation_and_access():
+    cleanup_test_user(user)
+
+
+def test_admin_creation_and_delete():
     cleanup_test_user("admin")
-    
-    # Create admin
-    client.post("/api/init", json={"username": "admin", "master_password": "AdminPassword123!"})
-    res_login = client.post("/api/login", json={"username": "admin", "master_password": "AdminPassword123!"})
-    
-    assert res_login.status_code == 200
-    assert res_login.json()["role"] == "admin"
-    
-    token = res_login.json()["access_token"]
-    
-    # Access Admin Endpoint
-    res_admin = client.get("/api/admin/users", headers={"Authorization": f"Bearer {token}"})
-    assert res_admin.status_code == 200
-    assert "admin" in res_admin.json()["users"]
-    
+    cleanup_test_user("victimuser")
+
+    role = init_vault("admin", "AdminSuperSecurePassphrase!42")
+    assert role == "admin"
+
+    init_vault("victimuser", "VictimSecurePassphrase!99")
+    users = admin_list_users()
+    assert "admin" in users and "victimuser" in users
+
+    admin_delete_user("victimuser")
+    assert "victimuser" not in admin_list_users()
+
     cleanup_test_user("admin")
+
+
+def test_admin_unlock_user():
+    user = "unlockme"
+    cleanup_test_user(user)
+    strong_pass = "CorrectHorseBatteryStaple!99"
+    init_vault(user, strong_pass)
+
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            authenticate(user, "WrongPass!")
+
+    assert admin_list_users()[user]["status"] == "locked"
+
+    admin_unlock_user(user)
+    assert admin_list_users()[user]["status"] == "active"
+    assert admin_list_users()[user]["failed_attempts"] == 0
+
+    key, role = authenticate(user, strong_pass)
+    assert role == "user"
+    wipe_memory(key)
+    cleanup_test_user(user)
