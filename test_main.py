@@ -9,6 +9,8 @@ from main import (
     authenticate,
     get_vault,
     add_credential,
+    update_credential,
+    delete_credential,
     admin_list_users,
     admin_unlock_user,
     admin_delete_user,
@@ -116,5 +118,45 @@ def test_admin_unlock_user():
 
     key, role = authenticate(user, strong_pass)
     assert role == "user"
+    wipe_memory(key)
+    cleanup_test_user(user)
+
+
+def test_update_credential():
+    user = "updateuser"
+    cleanup_test_user(user)
+    strong_pass = "CorrectHorseBatteryStaple!99"
+    init_vault(user, strong_pass)
+    key, _ = authenticate(user, strong_pass)
+
+    add_credential(user, key, "github.com", "juanse", "OldPassword123!")
+    update_credential(user, key, "github.com", "juanse", "NewSuperPassword456!")
+
+    vault = get_vault(user, key)
+    assert vault["github.com"]["juanse"] == "NewSuperPassword456!"
+
+    with pytest.raises(ValueError, match="Credential not found"):
+        update_credential(user, key, "nonexistent.com", "nobody", "Pass123!")
+
+    wipe_memory(key)
+    cleanup_test_user(user)
+
+
+def test_delete_credential():
+    user = "deleteuser"
+    cleanup_test_user(user)
+    strong_pass = "CorrectHorseBatteryStaple!99"
+    init_vault(user, strong_pass)
+    key, _ = authenticate(user, strong_pass)
+
+    add_credential(user, key, "github.com", "juanse", "SecretPass!")
+    delete_credential(user, key, "github.com", "juanse")
+
+    vault = get_vault(user, key)
+    assert "github.com" not in vault
+
+    with pytest.raises(ValueError, match="Credential not found"):
+        delete_credential(user, key, "github.com", "juanse")
+
     wipe_memory(key)
     cleanup_test_user(user)

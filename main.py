@@ -210,6 +210,59 @@ def add_credential(
     logger.info(f"User '{username}' added credential for service '{service}'.")
 
 
+def update_credential(
+    username: str,
+    key: bytearray,
+    service: str,
+    service_username: str,
+    new_password: str,
+) -> None:
+    service = sanitize_input(service)
+    service_username = sanitize_input(service_username)
+    if len(new_password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Password exceeds maximum length of {MAX_PASSWORD_LENGTH} characters.")
+
+    vault_data = get_vault(username, key)
+    if service not in vault_data or service_username not in vault_data[service]:
+        raise ValueError("Credential not found.")
+
+    vault_data[service][service_username] = new_password
+
+    new_nonce = os.urandom(12)
+    new_ciphertext = AESGCM(bytes(key)).encrypt(
+        new_nonce, json.dumps(vault_data).encode("utf-8"), None
+    )
+    with open(f"{DATA_DIR}/{username}_vault.enc", "wb") as f:
+        f.write(new_nonce + new_ciphertext)
+    logger.info(f"User '{username}' updated credential for service '{service}'.")
+
+
+def delete_credential(
+    username: str,
+    key: bytearray,
+    service: str,
+    service_username: str,
+) -> None:
+    service = sanitize_input(service)
+    service_username = sanitize_input(service_username)
+
+    vault_data = get_vault(username, key)
+    if service not in vault_data or service_username not in vault_data[service]:
+        raise ValueError("Credential not found.")
+
+    del vault_data[service][service_username]
+    if not vault_data[service]:
+        del vault_data[service]
+
+    new_nonce = os.urandom(12)
+    new_ciphertext = AESGCM(bytes(key)).encrypt(
+        new_nonce, json.dumps(vault_data).encode("utf-8"), None
+    )
+    with open(f"{DATA_DIR}/{username}_vault.enc", "wb") as f:
+        f.write(new_nonce + new_ciphertext)
+    logger.info(f"User '{username}' deleted credential for service '{service}'.")
+
+
 # --- ADMIN OPERATIONS ---
 def admin_list_users() -> dict:
     return load_metadata()
@@ -265,7 +318,9 @@ def user_menu(username: str, key: bytearray) -> None:
         print(f"\n--- Vault Menu ({username}) ---")
         print("1. View stored credentials (masked)")
         print("2. Add new credential")
-        print("3. Logout")
+        print("3. Update existing credential")
+        print("4. Delete a credential")
+        print("5. Logout")
         choice = input("Select an option: ").strip()
 
         if check_timeout(last_activity):
@@ -310,6 +365,32 @@ def user_menu(username: str, key: bytearray) -> None:
                 print(f"[!] Error: {e}")
 
         elif choice == "3":
+            try:
+                service = sanitize_input(input("Website / Service to update: "))
+                s_user = sanitize_input(input("Username / Email: "))
+                new_pass = getpass.getpass("New Password (hidden): ")
+                if not service or not s_user or not new_pass:
+                    print("[!] All fields are required.")
+                    continue
+                update_credential(username, key, service, s_user, new_pass)
+                print("[+] Credential updated and re-encrypted.")
+            except ValueError as e:
+                print(f"[!] Error: {e}")
+
+        elif choice == "4":
+            try:
+                service = sanitize_input(input("Website / Service to delete: "))
+                s_user = sanitize_input(input("Username / Email: "))
+                confirm = input(f"Type 'DELETE' to remove '{s_user}' from '{service}': ").strip()
+                if confirm == "DELETE":
+                    delete_credential(username, key, service, s_user)
+                    print("[+] Credential permanently removed from vault.")
+                else:
+                    print("[*] Deletion cancelled.")
+            except ValueError as e:
+                print(f"[!] Error: {e}")
+
+        elif choice == "5":
             clear_terminal()
             print("[*] Logged out. Key wiped from RAM and terminal cleared.")
             break
